@@ -4,7 +4,7 @@
  */
 import { stripVTControlCharacters } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -219,6 +219,33 @@ describe('disconnectTargets', () => {
 
     expect(process.exitCode).toBe(1);
   });
+
+  it('keeps the stored background destination and the consent answers byte for byte (AC12)', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'disconnect-records-'));
+    vi.stubEnv('CODEMIE_HOME', home);
+    try {
+      const { writeStoredDestination, storedDestinationPath } = await import('@/cli/commands/shared/analytics-collection/stored-destination.js');
+      const { answerKeyOf, projectConsentPath, writeAnswer } = await import('@/agents/core/evidence/project-consent.js');
+      const destination = { project: 'proj', environmentUrl: 'https://api.example.com', owner: 'u@example.com', loginUrl: 'https://api.example.com' };
+      await writeStoredDestination(destination);
+      await writeAnswer(answerKeyOf(destination), 'no');
+      const { readFile } = await import('node:fs/promises');
+      const before = [await readFile(storedDestinationPath()), await readFile(projectConsentPath())];
+      vi.doMock('../connectors/claude-code-otlp.js', () => ({
+        removeClaudeCodeOtlpConfig: vi.fn().mockResolvedValue({ removed: true, path: '/home/u/.claude/settings.json', mode: 'full' }),
+      }));
+      const { disconnectTargets } = await import('../disconnect-orchestrator.js');
+
+      await disconnectTargets({ targets: { claudeCodeOtlp: true } });
+
+      expect(await readFile(storedDestinationPath())).toEqual(before[0]);
+      expect(await readFile(projectConsentPath())).toEqual(before[1]);
+    } finally {
+      vi.unstubAllEnvs();
+      await (await import('@/utils/logger.js')).logger.close();
+      await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
 });
 
 describe('disconnectTargets — the analytics aggregates', () => {
@@ -233,7 +260,7 @@ describe('disconnectTargets — the analytics aggregates', () => {
    */
   async function machine(
     found: Array<'desktop' | 'vscode' | 'vscodeInsiders' | 'claude'>,
-    configured: Array<'desktop' | 'desktopProxy' | 'claudeCode' | 'routeStable' | 'routeInsiders'> = [],
+    configured: Array<'desktop' | 'desktopProxy' | 'desktopThrows' | 'claudeCode' | 'routeStable' | 'routeInsiders' | 'routeStableThrows'> = [],
   ): Promise<void> {
     if (found.includes('desktop')) await mkdir(join(home, 'Applications', 'Claude.app'), { recursive: true });
     vi.doMock('@/telemetry/clients/claude-desktop/claude-desktop.paths.js', async (importOriginal) => ({
@@ -262,7 +289,10 @@ describe('disconnectTargets — the analytics aggregates', () => {
       return {
         ...actual,
         removeDesktopConfig: removers.desktop,
-        readDesktopGateway: configured.includes('desktopProxy') ? async () => ({ port: 4001 }) : actual.readDesktopGateway,
+        readDesktopGateway: async (...args: Parameters<typeof actual.readDesktopGateway>) => {
+          if (configured.includes('desktopThrows')) throw new Error('Claude Desktop config unreadable');
+          return configured.includes('desktopProxy') ? { port: 4001 } : actual.readDesktopGateway(...args);
+        },
       };
     });
     vi.doMock('@/telemetry/clients/claude-desktop/claude-desktop.gateway.js', async (importOriginal) => ({
@@ -273,8 +303,10 @@ describe('disconnectTargets — the analytics aggregates', () => {
       ...(await importOriginal<typeof import('../connectors/vscode-claude-code.js')>()),
       removeVsCodeClaudeCodeConfig: removers.vscode,
       // The extension's route in an edition's settings.json, pointed at a local CodeMie gateway.
-      readVsCodeClaudeCodeGateway: async (_key: string, insiders = false) =>
-        configured.includes(insiders ? 'routeInsiders' : 'routeStable') ? { port: 4001, key: 'named' } : null,
+      readVsCodeClaudeCodeGateway: async (_key: string, insiders = false) => {
+        if (!insiders && configured.includes('routeStableThrows')) throw new Error('settings.json unreadable');
+        return configured.includes(insiders ? 'routeInsiders' : 'routeStable') ? { port: 4001, key: 'named' } : null;
+      },
     }));
     vi.doMock('../connectors/claude-code-otlp.js', async (importOriginal) => ({
       ...(await importOriginal<typeof import('../connectors/claude-code-otlp.js')>()),
@@ -500,6 +532,159 @@ describe('disconnectTargets — the analytics aggregates', () => {
     expect(process.exitCode).toBe(1);
   });
 
+  describe('--claude-otlp lists the routed apps and asks before any change (AC15)', () => {
+    let confirmReplace: ReturnType<typeof vi.fn>;
+    let stderr: string[];
+    const isTTY = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
+    const lines = (): string[] => printed.map(stripVTControlCharacters);
+
+    function terminal(answer: boolean | 'none'): void {
+      Object.defineProperty(process.stdin, 'isTTY', { value: answer !== 'none', configurable: true });
+      confirmReplace = vi.fn().mockResolvedValue(answer === true);
+      vi.doMock('../connect-destination.js', async (importOriginal) => ({
+        ...(await importOriginal<typeof import('../connect-destination.js')>()),
+        confirmReplace,
+      }));
+    }
+
+    beforeEach(() => {
+      stderr = [];
+      vi.spyOn(process.stderr, 'write').mockImplementation((chunk: string | Uint8Array) => {
+        stderr.push(String(chunk));
+        return true;
+      });
+    });
+
+    afterEach(() => {
+      vi.doUnmock('../connect-destination.js');
+      if (isTTY) Object.defineProperty(process.stdin, 'isTTY', isTTY);
+      else delete (process.stdin as { isTTY?: boolean }).isTTY;
+    });
+
+    it('Desktop and the stable extension routed: both listed, one question, removed on Confirm', async () => {
+      await machine(['desktop', 'vscode', 'claude'], ['desktopProxy', 'routeStable']);
+      terminal(true);
+      const { disconnectTargets } = await import('../disconnect-orchestrator.js');
+
+      expect(await disconnectTargets({ targets: CLAUDE, aggregates: ['claude-otlp'] })).toBe(true);
+
+      expect(lines()).toContain('  - Claude Desktop');
+      expect(lines()).toContain('  - VS Code Claude Code extension');
+      expect(confirmReplace).toHaveBeenCalledTimes(1);
+      expect(removers.desktop).toHaveBeenCalled();
+      expect(removers.vscode.mock.calls).toEqual([['codemie-proxy', false]]);
+      expect(removers.claudeCode).toHaveBeenCalled();
+    });
+
+    it('Decline changes no client file and resolves true', async () => {
+      await machine(['desktop', 'vscode', 'claude'], ['desktopProxy', 'routeStable']);
+      terminal(false);
+      const { disconnectTargets } = await import('../disconnect-orchestrator.js');
+
+      expect(await disconnectTargets({ targets: CLAUDE, aggregates: ['claude-otlp'] })).toBe(true);
+
+      expect(confirmReplace).toHaveBeenCalledTimes(1);
+      expect(removers.desktop).not.toHaveBeenCalled();
+      expect(removers.vscode).not.toHaveBeenCalled();
+      expect(removers.claudeCode).not.toHaveBeenCalled();
+      expect(process.exitCode).toBe(0);
+    });
+
+    it('an edition whose route check throws: listed as could not be checked, asked about, removed on Confirm', async () => {
+      await machine(['vscode', 'claude'], ['routeStableThrows']);
+      terminal(true);
+      const { disconnectTargets } = await import('../disconnect-orchestrator.js');
+
+      await disconnectTargets({ targets: CLAUDE, aggregates: ['claude-otlp'] });
+
+      expect(lines()).toContain('  - VS Code Claude Code extension (could not be checked)');
+      expect(confirmReplace).toHaveBeenCalledTimes(1);
+      expect(removers.vscode.mock.calls).toEqual([['codemie-proxy', false]]);
+    });
+
+    it('Claude Desktop whose config read fails: listed as could not be checked, asked about, removed on Confirm', async () => {
+      await machine(['desktop', 'claude'], ['desktopThrows']);
+      terminal(true);
+      const { disconnectTargets } = await import('../disconnect-orchestrator.js');
+
+      await disconnectTargets({ targets: CLAUDE, aggregates: ['claude-otlp'] });
+
+      expect(lines()).toContain('  - Claude Desktop (could not be checked)');
+      expect(lines()).not.toContain('  - Claude Desktop');
+      expect(confirmReplace).toHaveBeenCalledTimes(1);
+      expect(removers.desktop).toHaveBeenCalled();
+    });
+
+    it('no app in the plan: no question, the hook connector still removed', async () => {
+      await machine(['claude'], ['claudeCode']);
+      terminal(false);
+      const { disconnectTargets } = await import('../disconnect-orchestrator.js');
+
+      await disconnectTargets({ targets: CLAUDE, aggregates: ['claude-otlp'] });
+
+      expect(confirmReplace).not.toHaveBeenCalled();
+      expect(removers.claudeCode).toHaveBeenCalled();
+    });
+
+    it('--yes asks nothing and removes the routes', async () => {
+      await machine(['desktop', 'vscode', 'claude'], ['desktopProxy', 'routeStable']);
+      terminal(false);
+      const { disconnectTargets } = await import('../disconnect-orchestrator.js');
+
+      await disconnectTargets({ targets: CLAUDE, aggregates: ['claude-otlp'], yes: true });
+
+      expect(confirmReplace).not.toHaveBeenCalled();
+      expect(removers.desktop).toHaveBeenCalled();
+      expect(removers.vscode).toHaveBeenCalled();
+      expect(stderr.join('')).not.toContain('Deprecated:');
+    });
+
+    it('unattended without --yes proceeds and writes the notice to stderr', async () => {
+      await machine(['desktop', 'vscode', 'claude'], ['desktopProxy', 'routeStable']);
+      terminal('none');
+      const { disconnectTargets } = await import('../disconnect-orchestrator.js');
+
+      await disconnectTargets({ targets: CLAUDE, aggregates: ['claude-otlp'] });
+
+      expect(confirmReplace).not.toHaveBeenCalled();
+      expect(removers.desktop).toHaveBeenCalled();
+      expect(removers.vscode).toHaveBeenCalled();
+      expect(stderr.join('')).toContain(
+        'Deprecated: codemie proxy disconnect --claude-otlp without --yes in a non-interactive run — use codemie proxy disconnect --claude-otlp --yes instead'
+      );
+    });
+
+    it('the stored destination and the consent answer stay byte for byte on Confirm', async () => {
+      await machine(['desktop', 'vscode', 'claude'], ['desktopProxy', 'routeStable']);
+      terminal(true);
+      const { writeStoredDestination, storedDestinationPath } = await import('@/cli/commands/shared/analytics-collection/stored-destination.js');
+      const { answerKeyOf, projectConsentPath, writeAnswer } = await import('@/agents/core/evidence/project-consent.js');
+      const destination = { project: 'proj', environmentUrl: 'https://api.example.com', owner: 'u@example.com', loginUrl: 'https://api.example.com' };
+      await writeStoredDestination(destination);
+      await writeAnswer(answerKeyOf(destination), 'yes');
+      const { readFile } = await import('node:fs/promises');
+      const before = [await readFile(storedDestinationPath()), await readFile(projectConsentPath())];
+      const { disconnectTargets } = await import('../disconnect-orchestrator.js');
+
+      await disconnectTargets({ targets: CLAUDE, aggregates: ['claude-otlp'] });
+
+      expect(confirmReplace).toHaveBeenCalledTimes(1);
+      expect(await readFile(storedDestinationPath())).toEqual(before[0]);
+      expect(await readFile(projectConsentPath())).toEqual(before[1]);
+    });
+
+    it('--claude-desktop alone asks nothing', async () => {
+      await machine(['desktop'], ['desktopProxy']);
+      terminal(false);
+      const { disconnectTargets } = await import('../disconnect-orchestrator.js');
+
+      await disconnectTargets({ targets: { claudeDesktop: true } });
+
+      expect(confirmReplace).not.toHaveBeenCalled();
+      expect(removers.desktop).toHaveBeenCalled();
+    });
+  });
+
   it('bare disconnect lists the two aggregates', async () => {
     const { disconnectTargets } = await import('../disconnect-orchestrator.js');
 
@@ -511,5 +696,253 @@ describe('disconnectTargets — the analytics aggregates', () => {
     expect(lines).toContain('  --claude-otlp         Every Claude client (analytics, and the Desktop/VS Code proxy route)');
     expect(lines).toContain('  --copilot-otlp        Every Copilot client (Copilot Chat and Copilot CLI analytics)');
     expect(lines).toContain('  codemie proxy disconnect --claude-otlp');
+  });
+});
+
+describe('disconnectClaudeDesktop — the profile library', () => {
+  const LOCAL = 'codemie-proxy';
+  const USER_PROFILE = {
+    inferenceProvider: 'gateway',
+    inferenceGatewayBaseUrl: 'https://gateway.example.com',
+    inferenceGatewayApiKey: 'user-secret-key',
+  };
+  const CODEMIE_PROFILE = {
+    inferenceProvider: 'gateway',
+    inferenceGatewayBaseUrl: 'http://127.0.0.1:4002',
+    inferenceGatewayApiKey: `${LOCAL}.claude-desktop`,
+  };
+  const LEGACY_CONFIG = {
+    inferenceProvider: 'gateway',
+    inferenceGatewayBaseUrl: 'http://127.0.0.1:4001',
+    inferenceGatewayApiKey: LOCAL,
+    unrelatedUserKey: 'kept',
+  };
+  let home: string;
+  let libDir: string;
+  let printed: string[];
+
+  async function seed(meta: Record<string, unknown>, profiles: Record<string, unknown>, record?: Record<string, unknown>): Promise<void> {
+    await mkdir(libDir, { recursive: true });
+    await writeFile(join(libDir, '_meta.json'), JSON.stringify(meta), 'utf-8');
+    for (const [id, content] of Object.entries(profiles)) await writeFile(join(libDir, `${id}.json`), JSON.stringify(content), 'utf-8');
+    if (record) {
+      const { getDesktopStatePath } = await import('../connectors/desktop-library.js');
+      await mkdir(dirname(getDesktopStatePath()), { recursive: true });
+      await writeFile(getDesktopStatePath(), JSON.stringify({
+        version: 1, baseDir: dirname(libDir), codemieProfileId: 'codemie-1', applied: true, previousAppliedId: 'user-1',
+        sourceProfile: { kind: 'profile', id: 'user-1', name: 'Mine' },
+        imported: { mcp: ['notes'], marketplaces: [], settings: ['someSetting'] }, legacyProfiles: [], ...record,
+      }), 'utf-8');
+    }
+  }
+
+  beforeEach(async () => {
+    vi.resetModules();
+    process.exitCode = 0;
+    home = await mkdtemp(join(tmpdir(), 'disconnect-desktop-home-'));
+    for (const name of ['HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'XDG_CONFIG_HOME']) vi.stubEnv(name, home);
+    vi.stubEnv('CODEMIE_HOME', join(home, '.codemie'));
+    const { getDesktopBaseDir } = await import('../connectors/desktop.js');
+    libDir = join(getDesktopBaseDir(), 'configLibrary');
+    printed = [];
+    const capture = (message: unknown): void => { printed.push(stripVTControlCharacters(String(message))); };
+    vi.spyOn(console, 'log').mockImplementation(capture);
+    vi.spyOn(console, 'error').mockImplementation(capture);
+  });
+
+  afterEach(async () => {
+    await (await import('@/utils/logger.js')).logger.close();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    process.exitCode = 0;
+    await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+
+  it('re-applies the user profile and reads what was imported, and from which profile, off the record', async () => {
+    await seed(
+      { appliedId: 'codemie-1', entries: [{ id: 'user-1', name: 'Mine' }, { id: 'codemie-1', name: 'CodeMie Proxy' }] },
+      { 'user-1': USER_PROFILE, 'codemie-1': CODEMIE_PROFILE },
+      {}
+    );
+    const { disconnectClaudeDesktop } = await import('../disconnect-orchestrator.js');
+
+    await disconnectClaudeDesktop();
+
+    const out = printed.join('\n');
+    expect(JSON.parse(await readFile(join(libDir, '_meta.json'), 'utf-8')).appliedId).toBe('user-1');
+    expect(out).toContain('Applied profile: Mine');
+    expect(out).toContain('notes');
+    expect(out).toContain('someSetting');
+    expect(out).toContain('from "Mine"');
+    expect(out).toContain('Quit and reopen Claude Desktop');
+    expect(process.exitCode).toBe(0);
+  });
+
+  it('says MCP servers none when only marketplaces and settings were imported', async () => {
+    await seed(
+      { appliedId: 'codemie-1', entries: [{ id: 'user-1', name: 'Mine' }, { id: 'codemie-1', name: 'CodeMie Proxy' }] },
+      { 'user-1': USER_PROFILE, 'codemie-1': CODEMIE_PROFILE },
+      { imported: { mcp: [], marketplaces: ['acme/plugins'], settings: [] } }
+    );
+    const { disconnectClaudeDesktop } = await import('../disconnect-orchestrator.js');
+
+    await disconnectClaudeDesktop();
+
+    expect(printed.join('\n')).toContain('MCP servers: none');
+    expect(printed.join('\n')).toContain('Plugins (1): acme/plugins');
+  });
+
+  it('says nothing is restorable when the previous profile is gone, and names no applied profile', async () => {
+    await seed(
+      { appliedId: 'codemie-1', entries: [{ id: 'codemie-1', name: 'CodeMie Proxy' }] },
+      { 'codemie-1': CODEMIE_PROFILE },
+      { previousAppliedId: null }
+    );
+    const { disconnectClaudeDesktop } = await import('../disconnect-orchestrator.js');
+
+    await disconnectClaudeDesktop();
+
+    const out = printed.join('\n');
+    expect(out).toContain('nothing to restore');
+    expect(out).toContain('Quit and reopen Claude Desktop');
+    expect(JSON.parse(await readFile(join(libDir, '_meta.json'), 'utf-8')).appliedId).toBeUndefined();
+  });
+
+  it('names the user\'s own profiles to apply when nothing is restorable', async () => {
+    await seed(
+      { appliedId: 'codemie-1', entries: [{ id: 'user-1', name: 'Mine' }, { id: 'codemie-1', name: 'CodeMie Proxy' }] },
+      { 'user-1': USER_PROFILE, 'codemie-1': CODEMIE_PROFILE },
+      { previousAppliedId: null }
+    );
+    const { disconnectClaudeDesktop } = await import('../disconnect-orchestrator.js');
+
+    await disconnectClaudeDesktop();
+
+    const out = printed.join('\n');
+    expect(out).toContain('No profile is applied');
+    expect(out).toContain('apply one of yours (Mine)');
+    expect(out).toContain('codemie proxy connect --claude-desktop');
+    expect(out).not.toContain('will not load its configuration');
+  });
+
+  it('names an unreadable profile file and says Desktop will not load its configuration, even when the previous profile is restored', async () => {
+    await seed(
+      { appliedId: 'codemie-1', entries: [{ id: 'user-1', name: 'Mine' }, { id: 'codemie-1', name: 'CodeMie Proxy' }, { id: 'stray', name: 'Stray' }] },
+      { 'user-1': USER_PROFILE, 'codemie-1': CODEMIE_PROFILE },
+      {}
+    );
+    await writeFile(join(libDir, 'stray.json'), '{nope', 'utf-8');
+    const { disconnectClaudeDesktop } = await import('../disconnect-orchestrator.js');
+
+    await disconnectClaudeDesktop();
+
+    const out = printed.join('\n');
+    expect(out).toContain('will not load its configuration');
+    expect(out).toContain(join(libDir, 'stray.json'));
+    expect(out).not.toContain('No profile is applied');
+    expect(JSON.parse(await readFile(join(libDir, '_meta.json'), 'utf-8')).appliedId).toBe('user-1');
+  });
+
+  it('shows the whole path of an unreadable file, however long', async () => {
+    const longId = `profile-${'x'.repeat(90)}`;
+    await seed(
+      { appliedId: 'codemie-1', entries: [{ id: 'user-1', name: 'Mine' }, { id: 'codemie-1', name: 'CodeMie Proxy' }, { id: longId, name: 'Long' }] },
+      { 'user-1': USER_PROFILE, 'codemie-1': CODEMIE_PROFILE },
+      {}
+    );
+    await writeFile(join(libDir, `${longId}.json`), '{nope', 'utf-8');
+    const { disconnectClaudeDesktop } = await import('../disconnect-orchestrator.js');
+
+    await disconnectClaudeDesktop();
+
+    expect(printed.join('\n')).toContain(join(libDir, `${longId}.json`));
+  });
+
+  it('with the previous profile unreadable, names that file and the user\'s other profiles', async () => {
+    await seed(
+      { appliedId: 'codemie-1', entries: [{ id: 'user-1', name: 'Mine' }, { id: 'codemie-1', name: 'CodeMie Proxy' }, { id: 'user-2', name: 'Other mine' }] },
+      { 'codemie-1': CODEMIE_PROFILE, 'user-2': USER_PROFILE },
+      {}
+    );
+    await writeFile(join(libDir, 'user-1.json'), '{nope', 'utf-8');
+    const { disconnectClaudeDesktop } = await import('../disconnect-orchestrator.js');
+
+    await disconnectClaudeDesktop();
+
+    const out = printed.join('\n');
+    expect(out).toContain(join(libDir, 'user-1.json'));
+    expect(out).toContain('apply one of yours (Other mine)');
+    expect(out).not.toContain('(Mine');
+  });
+
+  it('leaves a different applied profile applied and says so', async () => {
+    await seed(
+      { appliedId: 'other', entries: [{ id: 'user-1', name: 'Mine' }, { id: 'codemie-1', name: 'CodeMie Proxy' }, { id: 'other', name: 'Other' }] },
+      { 'user-1': USER_PROFILE, 'codemie-1': CODEMIE_PROFILE, other: USER_PROFILE },
+      {}
+    );
+    const { disconnectClaudeDesktop } = await import('../disconnect-orchestrator.js');
+
+    await disconnectClaudeDesktop();
+
+    expect(printed.join('\n')).toContain('Applied profile: Other (left as it is)');
+    expect(JSON.parse(await readFile(join(libDir, '_meta.json'), 'utf-8')).appliedId).toBe('other');
+  });
+
+  it('says the recorded profile is no longer CodeMie\'s and changes no Desktop file', async () => {
+    await seed(
+      { appliedId: 'codemie-1', entries: [{ id: 'codemie-1', name: 'CodeMie Proxy' }] },
+      { 'codemie-1': USER_PROFILE },
+      {}
+    );
+    const before = await readFile(join(libDir, '_meta.json'), 'utf-8');
+    const { disconnectClaudeDesktop } = await import('../disconnect-orchestrator.js');
+
+    await disconnectClaudeDesktop();
+
+    expect(printed.join('\n')).toContain('no longer CodeMie\'s');
+    expect(await readFile(join(libDir, '_meta.json'), 'utf-8')).toBe(before);
+  });
+
+  it('strips control characters from a profile name before showing it', async () => {
+    await seed(
+      { appliedId: 'codemie-1', entries: [{ id: 'user-1', name: 'Mi\u001b[31mne' }, { id: 'codemie-1', name: 'CodeMie Proxy' }] },
+      { 'user-1': USER_PROFILE, 'codemie-1': CODEMIE_PROFILE },
+      { sourceProfile: { kind: 'profile', id: 'user-1', name: 'Mi\u001b[31mne' } }
+    );
+    const { disconnectClaudeDesktop } = await import('../disconnect-orchestrator.js');
+    const log = vi.mocked(console.log);
+
+    await disconnectClaudeDesktop();
+
+    expect(log.mock.calls.map((call) => String(call[0])).join('\n')).not.toContain('\u001b[31mne');
+  });
+
+  it('with no record, removes a legacy profile in place as before', async () => {
+    await seed({ appliedId: 'a', entries: [{ id: 'a', name: 'Foundry Proxy' }] }, { a: LEGACY_CONFIG });
+    const { disconnectClaudeDesktop } = await import('../disconnect-orchestrator.js');
+
+    await disconnectClaudeDesktop();
+
+    expect(printed.join('\n')).toContain('Claude Desktop disconnected');
+    expect(JSON.parse(await readFile(join(libDir, 'a.json'), 'utf-8'))).toEqual({ unrelatedUserKey: 'kept' });
+    expect(process.exitCode).toBe(0);
+  });
+
+  it('a profile that cannot be written fails the target with exit code 1 and writes no record', async () => {
+    await seed(
+      { appliedId: 'codemie-1', entries: [{ id: 'user-1', name: 'Mine' }, { id: 'codemie-1', name: 'CodeMie Proxy' }] },
+      { 'user-1': USER_PROFILE, 'codemie-1': CODEMIE_PROFILE },
+      {}
+    );
+    // a directory where the index file must be replaced makes its write fail
+    await rm(join(libDir, '_meta.json'));
+    await mkdir(join(libDir, '_meta.json'));
+    const { disconnectClaudeDesktop } = await import('../disconnect-orchestrator.js');
+
+    await disconnectClaudeDesktop();
+
+    expect(process.exitCode).toBe(1);
+    expect(printed.join('\n')).toContain('✗ Claude Desktop');
   });
 });
