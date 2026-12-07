@@ -9,7 +9,6 @@
 import chalk from 'chalk';
 import { ConfigLoader } from '../../../utils/config.js';
 import { resolveLoginUrl, resolveProfileCodeMieUrl } from '../../../providers/core/login-url.js';
-import { ProviderRegistry } from '../../../providers/index.js';
 import { displaySetupInstructions } from '../../../providers/integration/setup-ui.js';
 import {
   ClientNotInstalledError,
@@ -19,6 +18,7 @@ import {
 } from '../../../utils/errors.js';
 import { logger } from '../../../utils/logger.js';
 import { sanitizeLogArgs } from '../../../utils/security.js';
+import { DEPRECATION_REMOVE_ON, deprecate, registerDeprecation, type DeprecationEntry } from '../../deprecation.js';
 import { syncRegisteredSkills } from '../skills/setup/sync.js';
 import { syncPluginSkills } from '../skills/setup/sync-plugin.js';
 import {
@@ -37,20 +37,20 @@ import { DAEMON_LOCK_COMMAND_BUDGET_MS, DaemonLockError, withDaemonLock } from '
 import { reportDaemonProfileIdentity } from '../../../agents/core/launch-identity.js';
 import { describeProjectBinding, sanitizeDisplayText, type ProjectBindingState } from '../../../utils/project-binding.js';
 import {
-  writeDesktopConfig,
-  getDesktopBaseDir,
+  fetchClaudeModels,
   getCodeMieDesktopConfigPath,
   CODEMIE_DESKTOP_CONFIG_NAME,
   readDesktopGateway,
-  mapCanonicalToDesktop,
   describeManagedSettingsOverride,
-  summarizeManagedOauthShapes,
 } from './connectors/desktop.js';
+import { connectDesktop, type DesktopConnectSeams } from './connectors/desktop-connect.js';
+import type { Category } from './connectors/desktop-import.js';
+import { confirmCategory, pickSource } from './prompts/desktop-import.js';
 import { fetchManagedMcpServers } from './connectors/managed-mcp-remote.js';
 import { getVsCodeClaudeCodeSettingsPath, writeVsCodeClaudeCodeConfig } from './connectors/vscode-claude-code.js';
 import { writeVsCodeLanguageModelsConfig, type ConnectorGateway } from './connectors/vscode.js';
 import { checkProxyHealth } from './health-check.js';
-import { decideDesktopRoute, decideVsCodeRoute } from './claude-client-config-state.js';
+import { decideDesktopRoute, decideVsCodeRoute, unreadableDesktopConfigPath } from './claude-client-config-state.js';
 import { readConfiguredOtlpPort } from './connectors/claude-code-otlp-endpoint.js';
 import {
   discoverCodexModels,
@@ -62,7 +62,8 @@ import {
   writeCodexDesktopConfig,
 } from './connectors/codex-desktop.js';
 import { confirmClaudeCodeOtlp, runClaudeCodeOtlp, type ClaudeCodeOtlpAgreement, type ClaudeCodeOtlpDisplay } from './claude-code-otlp-flow.js';
-import { printEnableLaterHint, recordConnectConsent } from './connect-consent.js';
+import { printStoredNoLine, recordConnectConsent } from './connect-consent.js';
+import { answerKeyOf } from '@/agents/core/evidence/project-consent.js';
 import { writeCopilotChatOtlpConfig } from './connectors/copilot-chat-otlp.js';
 import { writeCopilotCliOtlpConfig } from './connectors/copilot-cli-otlp.js';
 import { isOmpExtensionInstalled, writeOmpExtension } from './connectors/omp.js';
@@ -103,10 +104,22 @@ import {
   confirmScopeDrops,
   runIfScopeUnchanged,
   warnIgnoredAnalyticsFlags,
+  warnIgnoredDesktopImportFlags,
   type AnalyticsTargetKey,
   type ScopeBaselines,
 } from './connect-scope-preflight.js';
 import { printAnalyticsProject } from './analytics-project-report.js';
+import { printPlainNotice, printSessionAnalyticsNotice, SCOPE_PROJECT_CONSENT_NOTICE } from './session-analytics-notice.js';
+import { daemonAnalyticsOf } from '@/cli/commands/shared/analytics-collection/daemon-analytics.js';
+import type { StoredDestination } from '@/cli/commands/shared/analytics-collection/stored-destination.js';
+import {
+  PROFILE_SOURCE_LABELS,
+  confirmConnectDestination,
+  destinationSaver,
+  hasBackgroundConnector,
+  resolveConnectProfile,
+  type ConnectDestination,
+} from './connect-destination.js';
 
 export const DEFAULT_DAEMON_PORT = 4001;
 
@@ -160,7 +173,22 @@ export interface ConnectOptions {
    * aggregate: they are routed through the proxy whatever they are configured with. Absent is none typed.
    */
   explicitRoutes?: ExplicitRoutes;
+  /** `--from`: the Claude Desktop gateway profile (name or id) to import from. */
+  from?: string;
+  /** `--import`: the Claude Desktop categories to import without asking. */
+  import?: Category[] | 'all' | 'none';
+  /** Runs before connect ends the process on a failure (the credential check, `printProxyError`). */
+  beforeExit?: () => Promise<void>;
 }
+
+/** What a connect run wired: `wired` — a client was (the connection recorded); `targets` — the targets whose writer succeeded. */
+export interface ConnectOutcome {
+  wired: boolean;
+  targets: ReadonlySet<keyof ConnectTargets>;
+}
+
+/** A connect run that wired nothing. */
+const NOTHING_WIRED: ConnectOutcome = { wired: false, targets: new Set() };
 
 /** The Claude clients whose route through the proxy was asked for by their own flag. */
 export interface ExplicitRoutes {
@@ -178,6 +206,18 @@ interface ClaudeRoutePlan {
   refreshHints: string[];
 }
 
+/**
+ * `--claude-otlp` keeps routing Claude Desktop and the VS Code extension while this entry is registered; the per-client
+ * flags replace it. There is no run-time date check: the release gate (`findPastDue`) fails a build that still registers the entry after its removal date, which forces the removal in code.
+ */
+export const CLAUDE_OTLP_APP_ROUTING_DEPRECATION: DeprecationEntry = {
+  kind: 'deprecated',
+  old: 'codemie proxy connect --claude-otlp routing Claude Desktop and the VS Code extension',
+  replacement: '--claude-desktop / --vscode-claude-code',
+  removeOn: DEPRECATION_REMOVE_ON,
+};
+registerDeprecation(CLAUDE_OTLP_APP_ROUTING_DEPRECATION);
+
 /** The line printed under a client's `configured` line once its model requests go through the proxy. */
 export function routeBillingLine(): string {
   return `  Its model requests now go through the gateway, not your Claude login.`;
@@ -188,8 +228,6 @@ const EXTENSION_SKIP_LINE =
 const EXTENSION_OTHER_GATEWAY_SKIP_LINE =
   '✓ VS Code Claude Code extension: analytics on (uses another gateway or key; model routing unchanged)';
 const EXTENSION_SWITCH_HINT = '  To route it through the proxy: codemie proxy connect --vscode-claude-code';
-const DESKTOP_SWITCH_HINT =
-  'Desktop analytics needs the gateway; to switch it: codemie proxy connect --claude-desktop';
 
 function disconnectToLoginHint(flag: string): string {
   return `To use your Claude login instead: codemie proxy disconnect ${flag}`;
@@ -230,16 +268,23 @@ async function resolveClaudeRoutes(
       // An unsupported platform: the writer reports it as it always did.
       logger.debug('[proxy] Claude Desktop route decision failed', ...sanitizeLogArgs({ error: String(error) }));
     }
-    if (decision === 'skip-1p' || decision === 'skip-other-gateway') {
+    if (decision === 'skip-1p' || decision === 'skip-other-gateway' || decision === 'skip-unreadable') {
       activeTargets.claudeDesktop = false;
-      const why = decision === 'skip-1p' ? 'uses your own Claude account' : 'it uses another gateway';
-      plan.skipped.push({ member: 'claudeDesktop', line: `– Claude Desktop: skipped — ${why}. ${DESKTOP_SWITCH_HINT}` });
+      const why = decision === 'skip-1p' ? 'uses your own Claude account'
+        : decision === 'skip-other-gateway' ? 'it uses another gateway'
+          : `${await unreadableFileText()} cannot be read; fix or remove it and run this again`;
+      plan.skipped.push({ member: 'claudeDesktop', line: `– Claude Desktop: skipped — ${why}.` });
     } else {
       plan.routed.push('claudeDesktop');
       if (decision === 'refresh') plan.refreshHints.push(disconnectToLoginHint('--claude-desktop'));
     }
   }
   return plan;
+}
+
+async function unreadableFileText(): Promise<string> {
+  const path = await unreadableDesktopConfigPath().catch(() => null);
+  return path === null ? 'its applied profile' : path;
 }
 
 /**
@@ -315,7 +360,8 @@ export function normalizeDaemonModel(model: string | undefined): string | undefi
 
 /**
  * Strict daemon match — the single reconciled matcher used for every target (spec §3.2): profile, port and
- * project, and provider, target URL and model when requested. The daemon serves every client, so no client
+ * project, and provider, target URL and model when requested. The project is the daemon's request project (the
+ * profile's), never the stored background destination's. The daemon serves every client, so no client
  * type is compared.
  */
 export function daemonMatchesRequest(
@@ -332,82 +378,6 @@ export function daemonMatchesRequest(
 }
 
 // ── Config resolution + credential/error helpers ─────────────────────────────
-
-/**
- * Resolve an SSO-backed CodeMie profile for the proxy. `commandExample` is the
- * base command echoed back in remediation messages (e.g.
- * `codemie proxy connect --claude-desktop`).
- */
-export async function resolveSsoProxyConfig(
-  profileName: string | undefined,
-  clientLabel: string,
-  commandExample: string
-): Promise<{
-  config: Awaited<ReturnType<typeof ConfigLoader.load>>;
-  profileSource: 'explicit' | 'active';
-}> {
-  const listCodeMieProfiles = async (): Promise<string[]> => {
-    const profiles = await ConfigLoader.listProfiles(process.cwd());
-    return profiles
-      .filter(({ profile }) => {
-        const provider = ProviderRegistry.getProvider(profile.provider ?? '');
-        return provider?.authType === 'sso';
-      })
-      .map(({ name }) => name);
-  };
-
-  if (profileName) {
-    const explicitConfig = await ConfigLoader.load(process.cwd(), { name: profileName });
-    const explicitProvider = ProviderRegistry.getProvider(explicitConfig.provider ?? '');
-
-    if (explicitProvider?.authType !== 'sso') {
-      const available = await listCodeMieProfiles();
-      const details = available.length > 0
-        ? `Profiles to try:\n- ${available.join('\n- ')}`
-        : renderHint({ reason: 'No SSO-backed CodeMie profiles were found', command: 'codemie setup' });
-
-      throw new ConfigurationError(
-        `Profile "${profileName}" cannot be used for ${clientLabel} proxy because it is not SSO-backed.\n\n` +
-        `${renderHint({ reason: 'Use an SSO-backed profile', command: `${commandExample} --profile <name>` })}\n\n` +
-        `${details}`
-      );
-    }
-
-    return {
-      config: explicitConfig,
-      profileSource: 'explicit'
-    };
-  }
-
-  // Resolve the active profile by name first so ConfigLoader.load()'s
-  // profile-protection branch engages - otherwise env vars like
-  // CODEMIE_BASE_URL silently clobber the profile's baseUrl below.
-  const activeProfileName = await ConfigLoader.getActiveProfileName(process.cwd());
-  const activeConfig = await ConfigLoader.load(
-    process.cwd(),
-    activeProfileName ? { name: activeProfileName } : undefined
-  );
-  const activeProvider = ProviderRegistry.getProvider(activeConfig.provider ?? '');
-  if (activeProvider?.authType === 'sso') {
-    return { config: activeConfig, profileSource: 'active' };
-  }
-
-  const available = await listCodeMieProfiles();
-  const providerName = activeConfig.provider ?? 'unknown';
-  const details = available.length > 0
-    ? `${renderHint({ reason: 'Switch to an SSO-backed profile', command: `codemie profile switch <codemie-profile> && ${commandExample}` })}\n\n` +
-    `Or run once with a specific profile:\n` +
-    `  ${commandExample} --profile <codemie-profile>\n\n` +
-    `Profiles to try:\n- ${available.join('\n- ')}`
-    : `No SSO-backed CodeMie profiles were found.\n\n` +
-    renderHint({ reason: 'Set up a profile', command: 'codemie setup' });
-
-  throw new ConfigurationError(
-    `${clientLabel} proxy needs an SSO-backed CodeMie profile.\n` +
-    `Current active profile: "${activeProfileName ?? 'unknown'}" (provider: ${providerName})\n\n` +
-    `${details}`
-  );
-}
 
 /**
  * Throwing, non-exiting credential check: safe on hook paths (no console, no process.exit).
@@ -447,12 +417,12 @@ export async function verifySsoCredentials(
   profileName: string,
   codeMieUrl?: string,
   provider?: string,
-  beforeExit?: () => void
+  beforeExit?: () => void | Promise<void>
 ): Promise<void> {
   try {
     await assertSsoCredentials(baseUrl, profileName, codeMieUrl, provider);
   } catch (err) {
-    beforeExit?.();
+    await beforeExit?.();
     const [firstLine, ...rest] = (err as Error).message.split('\n');
     console.error(chalk.red(`✗ ${firstLine}`));
     for (const line of rest) {
@@ -560,6 +530,7 @@ export const CONNECT_TARGET_LIST = [
   '',
   'Examples:',
   '  codemie proxy connect --claude-desktop',
+  '  codemie proxy connect --claude-desktop --from "Work gateway" --import mcp,settings',
   '  codemie proxy connect --codex-desktop',
   '  codemie proxy connect --omp',
   '  codemie proxy connect --vscode --vscode-claude-code',
@@ -640,7 +611,8 @@ export async function ensureDaemon(
   restartDaemon?: boolean,
   verbose?: boolean,
   writeRecord = true,
-  adoptLive = false
+  adoptLive = false,
+  destination?: Omit<StoredDestination, 'savedAt'>
 ): Promise<{ state: DaemonState; startedInThisRun: boolean }> {
   let { running, state } = await checkStatus();
   if (adoptLive && running && state) {
@@ -692,8 +664,7 @@ export async function ensureDaemon(
       port: requested.port,
       project: config.codeMieProject,
       ...(requested.projectBinding ? { projectBinding: requested.projectBinding } : {}),
-      syncApiUrl: config.ssoConfig?.apiUrl,
-      syncCodeMieUrl: config.codeMieUrl,
+      ...(await daemonAnalyticsOf(config, destination)), // the sync URLs: the destination's, else the profile's
       writeRecord,
       recordPort: writeRecord,
     });
@@ -706,6 +677,7 @@ export async function ensureDaemon(
 
 export type LoadedConfig = Awaited<ReturnType<typeof ConfigLoader.load>>;
 
+/** What a daemon for `profile` must run with: the profile's upstream and its own project (never the stored destination's). */
 export function buildRequestedConfig(
   profile: string,
   config: LoadedConfig,
@@ -775,44 +747,55 @@ function printFailures(results: TargetResult[]): void {
   }
 }
 
+/** The Claude Desktop import questions (`prompts/desktop-import.ts`); null means the prompt was closed. */
+const DESKTOP_IMPORT_PROMPTS: DesktopConnectSeams['prompts'] = { pickSource, confirmCategory };
+
+function printDesktopLine(line: string, level?: 'info' | 'warn'): void {
+  console.log(level === 'warn' ? chalk.yellow(`⚠ ${line}`) : line);
+}
+
+/** A report line that holds several lines: each one indented under the two-space report margin. */
+function indentReportLine(line: string): string {
+  return line.split('\n').map((part) => `  ${part}`).join('\n');
+}
+
+interface DesktopImportChoice {
+  from?: string;
+  import?: Category[] | 'all' | 'none';
+}
+
 /** `desktopConfigFile` is the CodeMie entry the provider-settings gate inspected; the write targets the same file. */
 async function runClaudeDesktop(
   state: DaemonState,
   verbose: boolean,
-  desktopConfigFile: string | undefined
+  desktopConfigFile: string | undefined,
+  importChoice: DesktopImportChoice = {}
 ): Promise<TargetResult> {
   try {
-    const canonical = state.syncCodeMieUrl
-      ? await fetchManagedMcpServers('claude-desktop', state.syncCodeMieUrl)
-      : null;
-    const orgMcpServers = canonical ? mapCanonicalToDesktop(canonical) : null;
-    const oauthShapes = summarizeManagedOauthShapes(orgMcpServers);
-    logger.info(
-      '[proxy] Resolved managed MCP servers for Claude Desktop',
-      ...sanitizeLogArgs({
-        codeMieUrl: state.syncCodeMieUrl,
-        fetchSucceeded: canonical !== null,
-        canonicalCount: canonical?.length ?? 0,
-        mappedCount: orgMcpServers?.length ?? 0,
-        mappedNames: orgMcpServers?.map((s) => s.name) ?? [],
-        oauthConfiguredCount: oauthShapes.oauthConfigured,
-        oauthFlaggedCount: oauthShapes.oauthFlagged,
-        noAuthCount: oauthShapes.noAuth,
-      })
+    const result = await connectDesktop(
+      {
+        from: importChoice.from,
+        import: importChoice.import,
+        interactive: canPromptForProject(),
+        state,
+        verbose,
+        targetConfigPath: desktopConfigFile,
+      },
+      {
+        prompts: DESKTOP_IMPORT_PROMPTS,
+        fetchCatalog: fetchManagedMcpServers,
+        fetchModels: fetchClaudeModels,
+        print: printDesktopLine,
+      }
     );
-    const { configPath, switchedFrom } = await writeDesktopConfig(
-      state.url,
-      state.gatewayKey,
-      getDesktopBaseDir(),
-      orgMcpServers,
-      undefined, // default managed-MCP state path
-      state.project,
-      desktopConfigFile
-    );
+    if (result.status === 'cancelled') {
+      console.log(chalk.yellow('Claude Desktop: cancelled, nothing changed'));
+      return { label: 'Claude Desktop', ok: false, skipped: true };
+    }
     logger.info(
       '[proxy] Claude Desktop proxy configuration written',
       ...sanitizeLogArgs({
-        configPath,
+        profileId: result.profileId,
         gatewayUrl: state.url,
         profile: state.profile,
         inferenceGatewayApiKey: `${state.gatewayKey}.${CLAUDE_DESKTOP}`,
@@ -828,23 +811,22 @@ async function runClaudeDesktop(
         ...sanitizeLogArgs({ managedSettingsWarning })
       );
     }
-    if (verbose) {
-      console.log(`  Config:  ${configPath}`);
-      console.log(`  Gateway: ${state.url}`);
-      console.log(chalk.dim('  Telemetry: metrics and conversations will sync as claude-desktop.'));
-    }
-    if (switchedFrom !== undefined) {
+    if (result.switchedFrom !== undefined) {
       console.log(chalk.yellow(
-        `  Switched Claude Desktop's active configuration from "${sanitizeDisplayText(switchedFrom)}" ` +
+        `  Switched Claude Desktop's active configuration from "${sanitizeDisplayText(result.switchedFrom)}" ` +
         `to "${CODEMIE_DESKTOP_CONFIG_NAME}".`
       ));
     }
-    console.log(chalk.yellow('  Restart Claude Desktop to apply changes.'));
+    for (const line of result.report) console.log(line.startsWith('Restart ') ? chalk.yellow(`  ${line}`) : indentReportLine(line));
+    if (verbose) {
+      console.log(`  Config:  ${result.configPath ?? desktopConfigFile ?? ''}`);
+      console.log(`  Gateway: ${state.url}`);
+      console.log(chalk.dim('  Telemetry: metrics and conversations will sync as claude-desktop.'));
+    }
     return { label: 'Claude Desktop', ok: true };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     logger.warn('[proxy] Failed to configure Claude Desktop', ...sanitizeLogArgs({ error: message }));
-    console.log(chalk.yellow(`  Could not configure Claude Desktop: ${message}`));
     return { label: 'Claude Desktop', ok: false, error: message };
   }
 }
@@ -1153,15 +1135,16 @@ export async function moveClientsToNamedKeys(state: DaemonState, targetOk: Reado
  * Once a target succeeded, the configs of the other clients that hold the shared key as text move to their named
  * keys, and so does Claude Desktop's on this daemon's port while the record holds an older CLI's client identity;
  * the record loses that identity once no client holds or may hold the shared key any more.
+ * Answers what was wired (`ConnectOutcome`); a failure that ends the process runs `beforeExit` first.
  */
-export async function connectTargets(opts: ConnectOptions): Promise<void> {
+export async function connectTargets(opts: ConnectOptions): Promise<ConnectOutcome> {
   const { targets } = opts;
   const aggregates = opts.aggregates ?? [];
 
   if (!hasAnyTarget(targets)) {
     console.log(CONNECT_TARGET_LIST);
     process.exitCode = 1;
-    return;
+    return NOTHING_WIRED;
   }
 
   const verbose = Boolean(opts.verbose);
@@ -1178,6 +1161,10 @@ export async function connectTargets(opts: ConnectOptions): Promise<void> {
   }
 
   warnIgnoredAnalyticsFlags(targets, opts.scope, Boolean(opts.yes), Boolean(opts.includePersonalSubscriptions));
+  // A project scope narrows only the sessions the connector tracks; CodeMie-inference launches are always reported.
+  if (opts.scope === 'project' && ANALYTICS_TARGETS.some((t) => targets[t.key])) printSessionAnalyticsNotice();
+  // `--scope project` keeps limiting the folders; the consent answer is per project, valid in every folder.
+  if (opts.scope === 'project' && targets.claudeCodeOtlp) printPlainNotice(SCOPE_PROJECT_CONSENT_NOTICE);
   // Coalesced only after the ignored-flag checks above, which need to see an omitted --scope.
   const scope: AllowlistScope = opts.scope ?? 'user';
 
@@ -1194,9 +1181,10 @@ export async function connectTargets(opts: ConnectOptions): Promise<void> {
   const { label, commandExample } = describeTargets(activeTargets, aggregates);
   // Every target's outcome; a target that fails before the dispatch lands here first.
   const results: TargetResult[] = [];
-  const failBeforeDispatch = (): void => {
+  const failBeforeDispatch = (): ConnectOutcome => {
     printFailures(results);
     if (results.length > 0) process.exitCode = 1;
+    return NOTHING_WIRED;
   };
 
   let startedInThisRun = false;
@@ -1207,6 +1195,8 @@ export async function connectTargets(opts: ConnectOptions): Promise<void> {
   let agreement: ClaudeCodeOtlpAgreement | undefined;
   let projectBinding: ProjectBindingState | undefined;
   let settingsSwitch: ProviderSettingsSwitch | null = null;
+  /** The destination this connect saves (its owner owns the consent answer); none without a background connector. */
+  let connectDestination: ConnectDestination | null | undefined;
   /** The CodeMie Claude Desktop entry this run inspects and writes; resolved once, before the provider-settings gate. */
   let desktopConfigFile: string | undefined;
   let scopeBaselines: ScopeBaselines;
@@ -1214,7 +1204,7 @@ export async function connectTargets(opts: ConnectOptions): Promise<void> {
     // Pre-lock phase: the scope confirmation runs before SSO, the daemon or any config is touched,
     // and sees the raw (possibly omitted) --scope.
     const baselines = await confirmScopeDrops(activeTargets, opts.scope, Boolean(opts.yes), keptLists);
-    if (!baselines || !hasAnyTarget(activeTargets)) return;
+    if (!baselines || !hasAnyTarget(activeTargets)) return NOTHING_WIRED;
     scopeBaselines = baselines;
 
     // Without a TTY the confirmation cannot be shown; --yes is the only
@@ -1226,7 +1216,9 @@ export async function connectTargets(opts: ConnectOptions): Promise<void> {
       }));
     }
 
-    const resolved = await resolveSsoProxyConfig(opts.profile, label, commandExample);
+    // Before SSO, the daemon or any config is touched: an unreadable stored destination refuses here.
+    const destinationOptions = { profile: opts.profile, yes: Boolean(opts.yes), clientLabel: label, commandExample };
+    const resolved = await resolveConnectProfile(hasBackgroundConnector(activeTargets), destinationOptions);
     config = resolved.config;
     if (!config.baseUrl) {
       throw new ConfigurationError(renderHint({ reason: 'No API URL configured', command: 'codemie setup' }));
@@ -1251,7 +1243,7 @@ export async function connectTargets(opts: ConnectOptions): Promise<void> {
     const printProfileLine = () => console.log(verbose
       ? chalk.cyan(
         `Using profile: ${profile} ` +
-        `(source: ${resolved.profileSource === 'explicit' ? '--profile' : 'active profile'})`
+        `(source: ${PROFILE_SOURCE_LABELS[resolved.profileSource]})`
       )
       : chalk.cyan(`Using profile: ${profile}`));
     // The confirmation prompt opens with its own `Using profile:` summary line, so this
@@ -1267,8 +1259,15 @@ export async function connectTargets(opts: ConnectOptions): Promise<void> {
       profile,
       config.codeMieUrl,
       config.provider,
-      () => printFailures(results)
+      async () => {
+        printFailures(results);
+        await opts.beforeExit?.();
+      }
     );
+
+    // Confirmed before anything is started or written: a declined change leaves destination, daemon and settings as they are.
+    connectDestination = 'stored' in resolved ? await confirmConnectDestination(resolved, destinationOptions) : undefined;
+    if (connectDestination === null) return failBeforeDispatch();
 
     // Before anything is started or written: Bedrock settings in Claude's own configuration would send
     // Claude traffic around the gateway this command is about to connect. Only the clients that will be
@@ -1281,12 +1280,13 @@ export async function connectTargets(opts: ConnectOptions): Promise<void> {
       { silent: Boolean(opts.yes), insiders, desktopConfigFile }
     );
 
-    if (activeTargets.claudeCodeOtlp && otlpDisplay) {
+    if (activeTargets.claudeCodeOtlp && otlpDisplay && connectDestination) {
       const confirmed = await confirmClaudeCodeOtlp(
         scope,
         Boolean(opts.overwrite),
         Boolean(opts.yes),
         otlpDisplay,
+        answerKeyOf(connectDestination.destination),
         Boolean(opts.includePersonalSubscriptions),
       ).catch((error: unknown) => failAggregateInvalidProjectList(error, members, results, () => {
         // The list is checked before the prompt opens, so the prompt never named the profile.
@@ -1310,6 +1310,11 @@ export async function connectTargets(opts: ConnectOptions): Promise<void> {
       }
     }
     if (!routePlanPrinted) printClaudeRoutePlan(routePlan);
+    warnIgnoredDesktopImportFlags(activeTargets, opts.from, opts.import);
+    // Once per run, when the aggregate (not an own flag) routes or refreshes Desktop or the extension.
+    if (routePlan.routed.some((member) => activeTargets[member as keyof ConnectTargets] && !opts.explicitRoutes?.[member as keyof ExplicitRoutes])) {
+      deprecate(CLAUDE_OTLP_APP_ROUTING_DEPRECATION);
+    }
 
     await settingsSwitch?.apply();
 
@@ -1324,9 +1329,12 @@ export async function connectTargets(opts: ConnectOptions): Promise<void> {
     const ensured = await withDaemonLock(DAEMON_LOCK_COMMAND_BUDGET_MS, async () => ensureDaemon(
       buildRequestedConfig(profile, config, projectBinding, await requestedDaemonPort()),
       config,
-      Boolean(opts.restartDaemon),
+      // A replaced destination restarts the daemon: the match does not compare the environment or login it reports to.
+      Boolean(opts.restartDaemon) || Boolean(connectDestination?.replaced),
       verbose,
-      false
+      false,
+      false,
+      connectDestination?.destination
     ));
     state = ensured.state;
     startedInThisRun = ensured.startedInThisRun;
@@ -1336,39 +1344,52 @@ export async function connectTargets(opts: ConnectOptions): Promise<void> {
     }
     printFailures(results);
     settingsSwitch?.printBackupNote();
+    await opts.beforeExit?.();
     printProxyError(error, 'Failed to connect proxy');
     // printProxyError calls process.exit and never returns; this explicit return
     // guarantees control can never fall through to the dispatch below with
     // `state`/`config` unassigned, independent of process.exit behavior.
-    return;
+    return NOTHING_WIRED;
   }
+
+  // The stored destination is saved once a target is wired, before any consent is recorded; proxy connect is its only writer.
+  const savedDestination = connectDestination;
+  const saveDestination = destinationSaver(savedDestination, results);
 
   // Per-target dispatch (spec §3.4) — each writer runs independently.
   // The `proxy connect` flags of the client configs this run wrote, and whether each write succeeded.
   const targetOk = new Map<string, boolean>();
   /** Whether each analytics member's writer succeeded, for the `configured (not installed yet)` lines. */
   const memberOk = new Map<AnalyticsMember, boolean>();
-  const runClient = async (flag: string, result: Promise<TargetResult>, member?: AnalyticsMember): Promise<void> => {
+  /** The targets whose writer succeeded. */
+  const wiredTargets = new Set<keyof ConnectTargets>();
+  const runClient = async (
+    key: keyof ConnectTargets,
+    flag: string,
+    result: Promise<TargetResult>,
+    member?: AnalyticsMember
+  ): Promise<void> => {
     const r = await result;
     results.push(r);
     targetOk.set(flag, r.ok);
+    if (r.ok) wiredTargets.add(key);
     if (member) memberOk.set(member, r.ok);
   };
   const editionFlag = (flag: string): string => (insiders ? `${flag} --insiders` : flag);
   if (activeTargets.claudeDesktop) {
-    await runClient('--claude-desktop', runClaudeDesktop(state, verbose, desktopConfigFile), 'claudeDesktop');
+    await runClient('claudeDesktop', '--claude-desktop', runClaudeDesktop(state, verbose, desktopConfigFile, { from: opts.from, import: opts.import }), 'claudeDesktop');
   }
   if (activeTargets.vscode) {
-    await runClient(editionFlag('--vscode'), runVscodeByok(state, insiders, config, verbose, projectBinding));
+    await runClient('vscode', editionFlag('--vscode'), runVscodeByok(state, insiders, config, verbose, projectBinding));
   }
   if (activeTargets.vscodeClaudeCode) {
     const skipRerun = members.has('vscodeClaudeCode')
       ? `codemie proxy connect ${editionFlag(aggregateFlagOf('vscodeClaudeCode'))}`
       : undefined;
-    await runClient(editionFlag('--vscode-claude-code'), runVscodeClaudeCode(state, insiders, skipRerun), 'vscodeClaudeCode');
+    await runClient('vscodeClaudeCode', editionFlag('--vscode-claude-code'), runVscodeClaudeCode(state, insiders, skipRerun), 'vscodeClaudeCode');
   }
   if (activeTargets.codexDesktop) {
-    await runClient('--codex-desktop', runCodexDesktop(state, {
+    await runClient('codexDesktop', '--codex-desktop', runCodexDesktop(state, {
       overwrite: Boolean(opts.overwrite),
       model: opts.model,
       profileModel: config.model,
@@ -1386,26 +1407,49 @@ export async function connectTargets(opts: ConnectOptions): Promise<void> {
     const r = await runIfScopeUnchanged(target, scopeBaselines, analyticsWriters[target.key]);
     results.push(r);
     memberOk.set(target.key, r.ok);
-    // The consent is recorded only once Claude Code settings are written; a denied question leaves the way to grant it later.
+    if (r.ok) wiredTargets.add(target.key);
+    // The answer is recorded only once Claude Code settings are written (a "no" too); a stored "no" is said with the grant command.
     if (target.key === 'claudeCodeOtlp' && r.ok && agreement) {
-      if (agreement.workConsent) results.push(await recordConnectConsent(scope, profile));
-      else if (agreement.deniedQuestion) printEnableLaterHint(scope);
+      await saveDestination();
+      if (agreement.answer && savedDestination) results.push(await recordConnectConsent(answerKeyOf(savedDestination.destination), agreement.answer));
+      else if (agreement.storedNo) printStoredNoLine();
     }
   }
   for (const member of notFound) {
     if (memberOk.get(member)) console.log(chalk.yellow(notInstalledLine(member)));
   }
   if (activeTargets.omp) {
-    await runClient('--omp', runOmp(Boolean(opts.overwrite)));
+    await runClient('omp', '--omp', runOmp(Boolean(opts.overwrite)));
   }
 
+  const wired = await finishConnect({ results, state, profile, targetOk, saveDestination, settingsSwitch, startedInThisRun });
+  return { wired, targets: wiredTargets };
+}
+
+/**
+ * The end of a connect run, once every requested target ran: the destination is saved and the connection recorded only
+ * when something was wired, the failed targets are listed with the exit code, and a daemon this run started is rolled
+ * back when nothing was. Answers whether something was wired.
+ */
+async function finishConnect(run: {
+  results: TargetResult[];
+  state: DaemonState;
+  profile: string;
+  targetOk: ReadonlyMap<string, boolean>;
+  saveDestination: () => Promise<void>;
+  settingsSwitch: ProviderSettingsSwitch | null;
+  startedInThisRun: boolean;
+}): Promise<boolean> {
+  const { results, state, profile, targetOk, saveDestination, settingsSwitch, startedInThisRun } = run;
   const anyFailed = results.some((r) => !r.ok && !r.skipped);
   const allFailed = results.every((r) => !r.ok);
+  const wired = results.some((r) => r.ok);
 
   // Record the connection only once something was actually wired, so a connect that
   // configured nothing never redirects hook cold starts. A refused write only warns.
   // Only such a connect moves the other clients off the shared key, as `proxy start` and `proxy restart` do.
-  if (results.some((r) => r.ok)) {
+  if (wired) {
+    await saveDestination();
     await writeConnectionRecord(state, profile, { port: state.port });
     await moveClientsToNamedKeys(state, targetOk);
     await printAnalyticsProject({ profile: state.profile });
@@ -1425,4 +1469,5 @@ export async function connectTargets(opts: ConnectOptions): Promise<void> {
   if (allFailed && startedInThisRun) {
     await rollbackOwnDaemon(state.pid);
   }
+  return wired;
 }
